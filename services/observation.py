@@ -40,9 +40,8 @@ class MessageParser:
             logger.info("No TS data found in message, skipping.")
             return None
 
-        # ssd (schedule date) is provisionally read off the parent uR record
-        # if TS itself doesn't carry it - unconfirmed against real Darwin
-        # messages, TS's own value (if present) wins.
+        # TS carries its own ssd (schedule date); fall back to the parent uR
+        # record in case a message ever leaves it out.
         ts_data = {"ssd": update_record.get("ssd"), **ts_data}
 
         try:
@@ -90,8 +89,13 @@ class Observer:
                 tiploc=location.tiploc,
                 planned_arr=location.planned_arr,
                 planned_dep=location.planned_dep,
-                est_arr=location.est_arr,
-                act_arr=location.act_arr,
+                est_arr=location.arrival.est,
+                est_dep=location.departure.est,
+                act_arr=location.arrival.act,
+                act_dep=location.departure.act,
+                planned_pass=location.planned_pass,
+                est_pass=location.passing.est,
+                act_pass=location.passing.act,
                 platform=location.platform,
             )
 

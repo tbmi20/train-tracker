@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 import psycopg2
 
@@ -162,6 +162,13 @@ class Database:
                 )
                 """)
 
+            # Added after the table first shipped, so existing databases need
+            # the ALTER. Passing points are what place a train between stops.
+            for column in ("planned_pass", "est_pass", "act_pass"):
+                cursor.execute(
+                    f"ALTER TABLE live_journey_events ADD COLUMN IF NOT EXISTS {column} VARCHAR(8)"
+                )
+
             # Modular stats storage - adding a new metric is "insert rows
             # with a new metric_name", never a schema change. scope_type is
             # e.g. 'station' or 'uid'; scope_value is the tiploc/uid itself.
@@ -310,6 +317,11 @@ class Database:
                 (schedule_id,),
             )
 
+            # A CIF cancellation ('C') is a bare BS record with no locations
+            if schedule.start_location is None or schedule.end_location is None:
+                self.conn.commit()
+                return
+
             rows = [
                 (
                     schedule_id,
@@ -417,7 +429,12 @@ class Database:
     def list_watchlist_stations(self) -> list[dict]:
         with self.conn.cursor() as cursor:
             cursor.execute(
-                "SELECT id, tiploc, destination_tiploc, created_at FROM watchlist_stations"
+                """
+                SELECT w.id, w.tiploc, t.tps_description AS name,
+                       w.destination_tiploc, w.created_at
+                FROM watchlist_stations w
+                JOIN tiplocs t ON t.tiploc = w.tiploc
+                """
             )
             return self._rows_as_dicts(cursor)
 
@@ -498,6 +515,9 @@ class Database:
         act_arr: str | None = None,
         act_dep: str | None = None,
         platform: str | None = None,
+        planned_pass: str | None = None,
+        est_pass: str | None = None,
+        act_pass: str | None = None,
     ) -> bool:
         """Returns False (and logs) instead of raising - see upsert_live_journey."""
         try:
@@ -506,8 +526,9 @@ class Database:
                     """
                     INSERT INTO live_journey_events (
                         rid, tiploc, planned_arr, planned_dep, est_arr, est_dep,
-                        act_arr, act_dep, platform, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now())
+                        act_arr, act_dep, platform, planned_pass, est_pass,
+                        act_pass, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
                     ON CONFLICT (rid, tiploc) DO UPDATE SET
                         planned_arr = COALESCE(EXCLUDED.planned_arr, live_journey_events.planned_arr),
                         planned_dep = COALESCE(EXCLUDED.planned_dep, live_journey_events.planned_dep),
@@ -516,6 +537,9 @@ class Database:
                         act_arr = COALESCE(EXCLUDED.act_arr, live_journey_events.act_arr),
                         act_dep = COALESCE(EXCLUDED.act_dep, live_journey_events.act_dep),
                         platform = COALESCE(EXCLUDED.platform, live_journey_events.platform),
+                        planned_pass = COALESCE(EXCLUDED.planned_pass, live_journey_events.planned_pass),
+                        est_pass = COALESCE(EXCLUDED.est_pass, live_journey_events.est_pass),
+                        act_pass = COALESCE(EXCLUDED.act_pass, live_journey_events.act_pass),
                         updated_at = now()
                     """,
                     (
@@ -528,6 +552,9 @@ class Database:
                         act_arr,
                         act_dep,
                         platform,
+                        planned_pass,
+                        est_pass,
+                        act_pass,
                     ),
                 )
             self.conn.commit()
@@ -541,6 +568,15 @@ class Database:
                 exc_info=True,
             )
             return False
+
+    def list_recent_rids(self) -> set[str]:
+        """Journeys heard from in the last day, so a restarted ingest service
+        carries on following them."""
+        with self.conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT rid FROM live_journeys WHERE updated_at > now() - interval '1 day'"
+            )
+            return {row[0] for row in cursor.fetchall()}
 
     # --- Stats -------------------------------------------------------------
 
@@ -656,6 +692,11 @@ class Database:
                 )
                 SELECT
                     d.uid, d.scheduled_departure, d.scheduled_platform,
+                    (
+                        SELECT t.tps_description FROM schedule_locations last
+                        JOIN tiplocs t ON t.tiploc = last.tiploc
+                        WHERE last.schedule_id = d.schedule_id AND last.location_type = 'LT'
+                    ) AS destination,
                     lj.rid, lj.cancelled,
                     lje.est_dep, lje.act_dep, lje.platform AS live_platform,
                     rel.value AS reliability_pct
@@ -704,24 +745,40 @@ class Database:
                     SELECT s.id, s.uid, s.stp_indicator
                     FROM schedules s
                     WHERE s.uid = %(uid)s
+                      AND s.stp_indicator <> 'C'
                       AND s.start_date <= %(today_yymmdd)s
                       AND s.end_date >= %(today_yymmdd)s
                       AND substring(s.days_run FROM %(weekday)s FOR 1) = '1'
                     ORDER BY
                         CASE s.stp_indicator
-                            WHEN 'C' THEN 0
                             WHEN 'O' THEN 1
                             WHEN 'N' THEN 2
                             WHEN 'P' THEN 3
                             ELSE 4
                         END
                     LIMIT 1
+                ),
+                -- A cancellation has no stops, so it's looked up on its own
+                -- rather than picked as the day's schedule.
+                cancellation AS (
+                    SELECT 1 FROM schedules s
+                    WHERE s.uid = %(uid)s
+                      AND s.stp_indicator = 'C'
+                      AND s.start_date <= %(today_yymmdd)s
+                      AND s.end_date >= %(today_yymmdd)s
+                      AND substring(s.days_run FROM %(weekday)s FOR 1) = '1'
                 )
                 SELECT
                     ds.uid, ds.stp_indicator,
+                    (
+                        SELECT t.tps_description FROM schedule_locations last
+                        JOIN tiplocs t ON t.tiploc = last.tiploc
+                        WHERE last.schedule_id = ds.id AND last.location_type = 'LT'
+                    ) AS destination,
                     substring(sl.scheduled_departure FROM 1 FOR 4) AS scheduled_departure,
                     sl.platform AS scheduled_platform,
-                    lj.rid, lj.cancelled,
+                    lj.rid,
+                    (COALESCE(lj.cancelled, FALSE) OR EXISTS (SELECT 1 FROM cancellation)) AS cancelled,
                     lje.est_dep, lje.act_dep, lje.platform AS live_platform,
                     rel.value AS reliability_pct
                 FROM day_schedule ds
@@ -747,3 +804,90 @@ class Database:
             )
             rows = self._rows_as_dicts(cursor)
             return rows[0] if rows else None
+
+    # --- Whole journey reads ----------------------------------------------------
+
+    def get_journey_schedule(self, uid: str, on: date) -> dict | None:
+        """The timetable a train runs to on a given day, or None if it doesn't run.
+
+        A cancellation carries no stops of its own, so the stops come from the
+        schedule it cancels and `cancelled` is set.
+        """
+        with self.conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT s.id, s.uid, s.stp_indicator, s.train_identity
+                FROM schedules s
+                WHERE s.uid = %(uid)s
+                  AND s.start_date <= %(day)s
+                  AND s.end_date >= %(day)s
+                  AND substring(s.days_run FROM %(weekday)s FOR 1) = '1'
+                ORDER BY
+                    CASE s.stp_indicator
+                        WHEN 'C' THEN 0
+                        WHEN 'O' THEN 1
+                        WHEN 'N' THEN 2
+                        WHEN 'P' THEN 3
+                        ELSE 4
+                    END
+                """,
+                {
+                    "uid": uid,
+                    "day": on.strftime("%y%m%d"),
+                    "weekday": on.isoweekday(),
+                },
+            )
+            schedules = self._rows_as_dicts(cursor)
+            running = [s for s in schedules if s["stp_indicator"] != "C"]
+            if not running:
+                return None
+
+            cursor.execute(
+                """
+                SELECT sl.stop_sequence, sl.location_type, sl.tiploc,
+                       t.tps_description AS name, t.crs_code AS crs,
+                       sl.scheduled_arrival, sl.scheduled_departure,
+                       sl.scheduled_pass, sl.public_arrival,
+                       sl.public_departure, sl.platform
+                FROM schedule_locations sl
+                JOIN tiplocs t ON t.tiploc = sl.tiploc
+                WHERE sl.schedule_id = %s
+                ORDER BY sl.stop_sequence
+                """,
+                (running[0]["id"],),
+            )
+            return {
+                "uid": uid,
+                "headcode": running[0]["train_identity"],
+                "cancelled": len(running) < len(schedules),
+                "stops": self._rows_as_dicts(cursor),
+            }
+
+    def get_journey_events(self, uid: str, on: date) -> list[dict]:
+        """Everything the live feed has said about a train on a given day."""
+        with self.conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT lje.*, lj.cancelled
+                FROM live_journeys lj
+                JOIN live_journey_events lje ON lje.rid = lj.rid
+                WHERE lj.uid = %s AND lj.ssd = %s
+                """,
+                (uid, on.isoformat()),
+            )
+            return self._rows_as_dicts(cursor)
+
+    def get_journey_history(self, uid: str, before: date, days: int) -> list[dict]:
+        """Actual times from this train's earlier runs, one row per stop per run."""
+        with self.conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT lje.tiploc, lje.planned_arr, lje.planned_dep,
+                       lje.act_arr, lje.act_dep
+                FROM live_journeys lj
+                JOIN live_journey_events lje ON lje.rid = lj.rid
+                WHERE lj.uid = %s AND lj.ssd >= %s AND lj.ssd < %s
+                """,
+                (uid, (before - timedelta(days=days)).isoformat(), before.isoformat()),
+            )
+            return self._rows_as_dicts(cursor)

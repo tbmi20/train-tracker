@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Train journeys</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f3f5f4, #101816);
+    --panel: light-dark(#ffffff, #18231f);
+    --ink: light-dark(#14211c, #e6eeea);
+    --quiet: light-dark(#57655f, #9aaba3);
+    --line: light-dark(#d5dcd8, #2c3a34);
+    --track: light-dark(#1d5c46, #6cc3a0);
+    --late: light-dark(#a8470a, #ffb072);
+    --very-late: light-dark(#b3202c, #ff9089);
+    --mine: light-dark(#e4f1eb, #20352d);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--page); color: var(--ink);
+    font: 16px/1.45 "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  }
+  main {
+    max-width: 1080px; margin: 0 auto; padding: 24px 16px 64px;
+    display: grid; gap: 24px; grid-template-columns: 280px minmax(0, 1fr);
+    align-items: start;
+  }
+  h1, h2, p, ol, ul { margin: 0; padding: 0; }
+  ol, ul { list-style: none; }
+  h2 { font-size: 1rem; font-weight: 600; margin-bottom: 8px; }
+  .quiet { color: var(--quiet); }
+  .num { white-space: nowrap; }
+  time, .num { font-variant-numeric: tabular-nums; }
+
+  .boards section + section { margin-top: 24px; }
+  .boards a {
+    display: grid; grid-template-columns: 3.2em 1fr; gap: 8px;
+    padding: 10px 8px; color: inherit; text-decoration: none;
+    border-top: 1px solid var(--line);
+  }
+  .boards a:hover, .boards a[aria-current] { background: var(--mine); }
+  :focus-visible { outline: 2px solid var(--track); outline-offset: 2px; }
+  .boards small { display: block; color: var(--quiet); }
+
+  .journey { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 24px; }
+  h1 { font-size: 1.6rem; line-height: 1.2; text-wrap: balance; }
+  .summary { margin: 16px 0 24px; display: grid; gap: 4px; max-width: 60ch; }
+  .summary strong { font-size: 1.15rem; font-weight: 600; }
+  .late { color: var(--late); } .very-late { color: var(--very-late); }
+
+  .row {
+    display: grid; align-items: center;
+    grid-template-columns: 24px minmax(0, 1fr) 4rem 4rem 6rem 6.5rem; column-gap: 12px;
+  }
+  .head { font-size: .85rem; color: var(--quiet); padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  .stop { position: relative; min-height: 48px; padding: 6px 0; }
+  .stop.mine { background: var(--mine); }
+  .stop.passing { min-height: 32px; padding: 2px 0; color: var(--quiet); font-size: .9rem; }
+  .stop::before {
+    content: ""; position: absolute; left: 10px; top: 0; bottom: 0; width: 4px;
+    background: var(--line);
+  }
+  .stop.reached::before { background: var(--track); }
+  .stop.first::before { top: 50%; } .stop.last::before { bottom: 50%; }
+  .dot {
+    position: relative; justify-self: center; width: 14px; height: 14px; border-radius: 50%;
+    background: var(--panel); border: 3px solid var(--line);
+  }
+  .passing .dot { width: 8px; height: 8px; border-width: 2px; }
+  .reached .dot { border-color: var(--track); }
+  .here .dot { width: 20px; height: 20px; border-color: var(--track); background: var(--track); }
+  .name { overflow-wrap: anywhere; }
+  .name small { display: block; color: var(--quiet); }
+  .cancelled .stop .planned { text-decoration: line-through; }
+  .forecast { font-style: italic; }
+  .foot { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; margin-top: 20px; font-size: .9rem; }
+  label { cursor: pointer; }
+  input { accent-color: var(--track); }
+
+  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); } .journey { order: -1; } }
+  @media (max-width: 560px) {
+    main { padding: 0 0 48px; }
+    .journey { border-width: 0 0 1px; border-radius: 0; padding: 20px 16px; }
+    .boards { padding: 0 16px; }
+    .row { grid-template-columns: 24px minmax(0, 1fr) 3.3rem 2.8rem 5.2rem; column-gap: 8px; }
+    .stop .num { font-size: .9rem; }
+    .head .usual { display: none; }
+    .stop .usual { grid-column: 2 / -1; font-size: .85rem; color: var(--quiet); }
+    .stop .usual:empty { display: none; }
+    .stop .usual::before { content: "Usually: "; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <nav class="boards" id="boards" aria-label="Your trains"></nav>
+  <article class="journey" id="journey" aria-live="polite"><p class="quiet">Pick a train to see its whole journey.</p></article>
+</main>
+<script>
+const REFRESH_MS = 30_000;
+const params = new URLSearchParams(location.search);
+const uid = params.get("uid");
+const mine = params.get("from");
+const on = params.get("on");
+let showPassing = false;
+let journey = null;
+
+const el = (tag, className, ...children) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children.filter((c) => c != null));
+  return node;
+};
+
+// CIF names are all capitals ("KINGSTON-UPON-THAMES").
+const tidy = (name) =>
+  (name || "").toLowerCase().replace(/(^|[^a-z'])([a-z])/g, (_, gap, letter) => gap + letter.toUpperCase())
+    .replace(/([ -])(On|Upon|In|Le|The|Of|And|Under)(?=[ -])/g, (word) => word.toLowerCase());
+
+const lateness = (minutes) => {
+  if (minutes == null) return "";
+  if (minutes === 0) return "On time";
+  return minutes > 0 ? `${minutes} min late` : `${-minutes} min early`;
+};
+const lateClass = (minutes) => (minutes >= 10 ? "very-late" : minutes >= 3 ? "late" : "");
+const pick = (stop, kind) => stop[`${kind}_dep`] || stop[`${kind}_arr`] || stop[`${kind}_pass`];
+
+function summary(j) {
+  const box = el("div", "summary");
+  if (j.cancelled) {
+    box.append(el("strong", "very-late", "This train is cancelled."));
+    return box;
+  }
+  if (!j.live) {
+    box.append(el("strong", "", "No live reports for this train yet."),
+      el("span", "quiet", "The times below are the timetable only, so this does not mean it is on time."));
+  }
+  const report = j.last_report;
+  if (report) {
+    const verb = { departed: "Left", arrived: "Arrived at", passed: "Passed" }[report.event];
+    const delay = report.delay == null ? "" : `, ${lateness(report.delay).toLowerCase()}`;
+    box.append(el("strong", lateClass(report.delay), `${verb} ${tidy(report.name)} at ${report.time}${delay}.`));
+  } else if (j.live) {
+    box.append(el("strong", "", "Not reported moving yet."));
+  }
+
+  // The stop you care about, until the train has been there.
+  const last = j.stops.at(-1);
+  const wanted = j.stops.find((s) => s.tiploc === mine && s.calls && !s.reached) || last;
+  if (wanted.reached) return box;
+  if (pick(wanted, "est")) {
+    box.append(el("span", "", `Forecast at ${tidy(wanted.name)}: ${pick(wanted, "est")}` +
+      (wanted.delay == null ? "." : `, ${lateness(wanted.delay).toLowerCase()}.`)));
+    const madeUp = report?.delay - wanted.delay;
+    if (wanted.delay != null && report?.delay != null && madeUp >= 3)
+      box.append(el("span", "late", `That forecast relies on the train making up ${madeUp} min on the way.`));
+  }
+  const usual = wanted.typical_delay;
+  if (usual)
+    box.append(el("span", "quiet",
+      `Usually ${lateness(usual.minutes).toLowerCase()} there, over ${usual.runs} earlier run${usual.runs === 1 ? "" : "s"}.`));
+  return box;
+}
+
+function stopRow(stop, index, j) {
+  const here = j.last_report?.stop_index === index;
+  if (!stop.calls && !showPassing && !here) return null;
+  const actual = pick(stop, "act");
+  const forecast = pick(stop, "est");
+  const row = el("li", "row stop");
+  row.classList.toggle("passing", !stop.calls);
+  row.classList.toggle("reached", stop.reached);
+  row.classList.toggle("here", here);
+  row.classList.toggle("mine", stop.tiploc === mine);
+  row.classList.toggle("first", index === 0);
+  row.classList.toggle("last", index === j.stops.length - 1);
+
+  const note = !stop.calls ? "Passes without stopping"
+    : stop.platform ? `Platform ${stop.platform}` : null;
+  const live = el("time", actual ? "" : "forecast", actual || forecast || "");
+  live.title = actual ? "Actual time" : forecast ? "Forecast" : "";
+  const delay = stop.delay != null ? lateness(stop.delay)
+    : stop.reached ? "No report" : "";
+  row.append(
+    el("span", "dot"),
+    el("span", "name", tidy(stop.name), note && el("small", "", note)),
+    el("time", "planned", pick(stop, "planned") || ""),
+    live,
+    el("span", `num ${lateClass(stop.delay)}`, delay),
+    el("span", "num usual", stop.typical_delay ? lateness(stop.typical_delay.minutes) : ""),
+  );
+  return row;
+}
+
+function drawJourney() {
+  const j = journey;
+  const calls = j.stops.filter((s) => s.calls);
+  const first = calls[0] || j.stops[0];
+  const last = calls.at(-1) || j.stops.at(-1);
+  document.title = `${pick(first, "planned")} to ${tidy(last.name)}`;
+
+  const toggle = el("input");
+  toggle.type = "checkbox";
+  toggle.checked = showPassing;
+  toggle.onchange = () => { showPassing = toggle.checked; drawJourney(); document.querySelector("#journey input").focus(); };
+
+  const updated = j.updated_at &&
+    new Date(j.updated_at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/London" });
+
+  document.getElementById("journey").replaceChildren(
+    el("h1", "", `${pick(first, "planned")} ${tidy(first.name)} to ${tidy(last.name)}`),
+    el("p", "quiet", `Train ${j.headcode || j.uid}, ${new Date(`${j.date}T12:00`).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" })}`),
+    summary(j),
+    el("div", "row head", el("span"), el("span", "", "Stop"), el("span", "", "Planned"),
+      el("span", "", "Live"), el("span", "", "Delay"), el("span", "usual", "Usually")),
+    el("ol", j.cancelled ? "cancelled" : "", ...j.stops.map((s, i) => stopRow(s, i, j))),
+    el("div", "foot",
+      el("label", "", toggle, " Show places it passes without stopping"),
+      el("span", "quiet", updated ? `Last live report received ${updated}. Forecasts are in italics.` : "")),
+  );
+}
+
+async function loadJourney() {
+  if (!uid) return;
+  const response = await fetch(`/journeys/${encodeURIComponent(uid)}${on ? `?on=${encodeURIComponent(on)}` : ""}`);
+  if (response.status === 404) {
+    document.getElementById("journey").replaceChildren(el("p", "", "This train isn't in the timetable for that day."));
+    return;
+  }
+  if (!response.ok) throw new Error(response.statusText);
+  journey = await response.json();
+  drawJourney();
+}
+
+function trainLink(train, from) {
+  const time = train.scheduled_departure;
+  const live = train.act_dep || train.est_dep;
+  const link = el("a", "",
+    el("time", "", `${time.slice(0, 2)}:${time.slice(2, 4)}`),
+    el("span", "", tidy(train.destination),
+      el("small", "", train.cancelled ? "Cancelled" : train.act_dep ? `Left at ${live}` : live ? `Forecast ${live}` : "No live reports yet")));
+  link.href = `/?${new URLSearchParams({ uid: train.uid, from })}`;
+  if (train.uid === uid) link.setAttribute("aria-current", "page");
+  return el("li", "", link);
+}
+
+async function loadBoards() {
+  const response = await fetch("/status");
+  if (!response.ok) throw new Error(response.statusText);
+  const { stations, trains } = await response.json();
+  const section = (title, items) => el("section", "", el("h2", "", title),
+    items.length ? el("ul", "", ...items) : el("p", "quiet", "Nothing more today."));
+  const sections = stations.map((s) => section(`From ${tidy(s.name)}`, s.departures.map((d) => trainLink(d, s.tiploc))));
+  if (trains.length) sections.unshift(section("Pinned trains", trains.map((t) => trainLink(t, t.origin_tiploc))));
+  if (!sections.length) sections.push(el("p", "quiet", "Your watchlist is empty. Add a station or train through the API at /docs."));
+  document.getElementById("boards").replaceChildren(...sections);
+}
+
+async function refresh() {
+  const results = await Promise.allSettled([loadBoards(), loadJourney()]);
+  if (results.some((r) => r.status === "rejected") && !document.getElementById("offline")) {
+    const warning = el("p", "very-late", "Can't reach the tracker, so these times may be old. Trying again shortly.");
+    warning.id = "offline";
+    document.getElementById("journey").prepend(warning);
+  } else if (results.every((r) => r.status === "fulfilled")) {
+    document.getElementById("offline")?.remove();
+  }
+}
+refresh();
+setInterval(refresh, REFRESH_MS);
+</script>
+</body>
+</html>
