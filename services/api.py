@@ -6,15 +6,19 @@ Run with: uv run uvicorn services.api:app --reload
 """
 
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import psycopg2
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from services.database import Database
+from services.journey import HISTORY_DAYS, build_journey
 
 load_dotenv()
 
@@ -105,6 +109,7 @@ def status() -> dict:
         station_boards.append(
             {
                 "tiploc": watch["tiploc"],
+                "name": watch["name"],
                 "destination_tiploc": watch["destination_tiploc"],
                 "departures": departures,
             }
@@ -116,6 +121,7 @@ def status() -> dict:
             uid=watch["uid"], origin_tiploc=watch["origin_tiploc"]
         )
         if train_status is not None:
+            train_status["origin_tiploc"] = watch["origin_tiploc"]
             pinned_trains.append(train_status)
 
     return {
@@ -123,3 +129,26 @@ def status() -> dict:
         "stations": station_boards,
         "trains": pinned_trains,
     }
+
+
+@app.get("/journeys/{uid}")
+def journey(uid: str, on: Optional[date] = None) -> dict:
+    """A train's whole journey on one day, today unless `on` is given."""
+    db = get_db()
+    on = on or datetime.now(ZoneInfo("Europe/London")).date()
+    schedule = db.get_journey_schedule(uid, on)
+    if schedule is None:
+        raise HTTPException(
+            status_code=404, detail=f"No timetable for train {uid} on {on}"
+        )
+    return build_journey(
+        schedule,
+        events=db.get_journey_events(uid, on),
+        history=db.get_journey_history(uid, before=on, days=HISTORY_DAYS),
+        on=on,
+    )
+
+
+@app.get("/", include_in_schema=False)
+def journey_page() -> FileResponse:
+    return FileResponse(Path(__file__).parent / "static" / "journey.html")

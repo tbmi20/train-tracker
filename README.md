@@ -20,6 +20,7 @@ Handing over to Claude for the rest of the readme. **Do not run without checking
 - [Darwin Kafka credentials](#darwin-kafka-credentials)
 - [Running it](#running-it)
 - [API reference](#api-reference)
+- [Whole journey view](#whole-journey-view)
 - [Managing your watchlist](#managing-your-watchlist)
 - [Airflow DAGs](#airflow-dags)
 - [Reliability stats](#reliability-stats)
@@ -77,6 +78,8 @@ services/
   api.py                         FastAPI service (always-on)
   database.py                    All Postgres access - schema + queries
   models.py                      Pydantic/dataclass models (CIF records, Darwin messages, Watchlist)
+  journey.py                     Lays live times and past delays over the timetable
+  static/journey.html            The whole journey web page
   observation.py                 Kafka message parsing + the Observer consume loop
   load_data.py                   CIF file parser (used by both main.py's schema-init path and the DAG)
   s3_downloader.py                S3 download/extract helpers
@@ -264,6 +267,8 @@ The API is then at `http://127.0.0.1:8000` (interactive docs at `/docs`).
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/status` | Everything for the display: upcoming departures for each watched station (with live status + reliability where available) and current status for each pinned train. |
+| `GET` | `/journeys/{uid}?on=` | A train's whole journey: every stop with planned, forecast and actual times, its delay, and how late it usually is there. `on` is a date (`YYYY-MM-DD`), today by default. |
+| `GET` | `/` | The journey view, a web page over `/status` and `/journeys/{uid}`. |
 | `GET` | `/stations/search?q=` | Look up a station by name/CRS code/tiploc, to find what to pass to the watchlist endpoints below. |
 | `GET` | `/watchlist/stations` | List current station-board watches. |
 | `POST` | `/watchlist/stations` | Add a station watch. Body: `{"tiploc": "...", "destination_tiploc": "..."}` (destination optional). |
@@ -271,6 +276,17 @@ The API is then at `http://127.0.0.1:8000` (interactive docs at `/docs`).
 | `GET` | `/watchlist/trains` | List current pinned-train watches. |
 | `POST` | `/watchlist/trains` | Pin a specific recurring train. Body: `{"uid": "...", "origin_tiploc": "..."}`. |
 | `DELETE` | `/watchlist/trains/{id}` | Unpin a train. |
+
+## Whole journey view
+
+Open `http://127.0.0.1:8000/` and pick a train. The page shows every stop on its
+route, where it was last reported, and how late it usually is at each stop (the
+median of its runs in the last 30 days). If the forecast for your stop is at least
+3 minutes better than the train's current delay, it says how much time the train
+would have to make up.
+
+The ingest service follows a train along its whole route once it has matched your
+watchlist. Trains that never match have a timetable but no live times.
 
 ## Managing your watchlist
 
@@ -415,17 +431,14 @@ confirmed real Darwin message samples, since this was built without a live
 feed to test against end-to-end. Worth revisiting once you've watched some
 real traffic:
 
-- **`TrainUpdate.ssd`** (schedule date, used to link a `rid` back to a
-  specific day's `schedules` row) is read from the parent Darwin `uR` record
-  if present, falling back to "today" otherwise. Confirm this against a real
-  message and adjust `services/observation.py`'s `MessageParser` if Darwin
-  actually carries it elsewhere.
-- **Departure vs. arrival field mapping** in `TrainLocation` (`services/models.py`)
-  only captures arrival-side estimated/actual times (`et`/`at`) - Darwin's real
-  keys for departure estimates/actuals (commonly `etd`/`atd`) aren't parsed yet,
-  so `est_dep`/`act_dep` in `live_journey_events` stay `None` until that's added.
-- **Cancellations** aren't detected from `TS` messages - `live_journeys.cancelled`
-  exists in the schema but nothing sets it `True` yet.
+- **Same-day cancellations** aren't detected. The journey view shows
+  cancellations that are in the CIF schedule, but not ones announced on the live
+  feed: `live_journeys.cancelled` exists in the schema and nothing sets it `True` yet.
+- **Live arrival/departure messages** are parsed to the same nested layout as a
+  captured passing message (`"pass": {"et": "10:46"}`). No arrival or departure
+  message has been captured to check that against yet.
+- **Repeat visits** - `live_journey_events` holds one row per location, so a train
+  that calls twice at the same mid-route location shows no live times there.
 - **`nightly_stats`'s "yesterday"** is computed in UTC, not the UK-local traffic
   day - only matters for a handful of trains running past midnight during BST.
 - **Reliability stats currently exist for pinned/watched trains and stations

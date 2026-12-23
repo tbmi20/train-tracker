@@ -39,10 +39,14 @@ def _write_schedule(schedule: Schedule, db: Database) -> bool:
     automated nightly S3 pull) can leave the last schedule in the file
     missing its end_location - upsert_schedule would otherwise crash on
     that with an unhelpful AttributeError. transaction_type 'D' (delete)
-    schedules never carry locations at all, so they're exempt from this
-    check.
+    schedules and stp_indicator 'C' (cancelled) ones never carry locations
+    at all, so they're exempt from this check.
     """
-    if schedule.transaction_type != "D" and schedule.end_location is None:
+    if (
+        schedule.transaction_type != "D"
+        and schedule.stp_indicator != "C"
+        and schedule.end_location is None
+    ):
         logger.warning(
             "Skipping incomplete schedule uid=%s (missing LT record - "
             "likely a truncated file)",

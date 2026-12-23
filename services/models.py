@@ -62,26 +62,29 @@ class UserSettings:
 
 
 # Pydantic models for Kafka messages
+class TrainTime(BaseModel):
+    """The arr/dep/pass block inside a Darwin location: a forecast ('et')
+    until the event happens, then the actual time ('at')."""
+
+    est: Optional[str] = Field(alias="et", default=None)
+    act: Optional[str] = Field(alias="at", default=None)
+    source: Optional[str] = Field(alias="src", default=None)
+
+
 class TrainLocation(BaseModel):
     # Mapping the short Darwin keys to readable names
     tiploc: str = Field(alias="tpl")
     planned_arr: Optional[str] = Field(alias="pta", default=None)
     planned_dep: Optional[str] = Field(alias="ptd", default=None)
 
-    # Reality check: actual times (at) take priority over estimated (et)
-    est_arr: Optional[str] = Field(alias="et", default=None)
-    act_arr: Optional[str] = Field(alias="at", default=None)
+    # Working (non-public) time for a location the train runs through
+    planned_pass: Optional[str] = Field(alias="wtp", default=None)
+
+    arrival: TrainTime = Field(alias="arr", default_factory=TrainTime)
+    departure: TrainTime = Field(alias="dep", default_factory=TrainTime)
+    passing: TrainTime = Field(alias="pass", default_factory=TrainTime)
 
     platform_dict: Optional[Union[dict, str]] = Field(alias="plat", default=None)
-    source: Optional[str] = Field(alias="src", default="Unknown")
-
-    @property
-    def current_status(self) -> str:
-        if self.act_arr:
-            return f"Arrived at {self.act_arr}"
-        if self.est_arr:
-            return f"Expected at {self.est_arr}"
-        return "On time"
 
     @property
     def platform(self) -> Optional[str]:
@@ -119,8 +122,7 @@ class TrainUpdate(BaseModel):
     uid: str
     # Schedule date (the CIF uid recurs daily, so this plus uid identifies
     # which day's `schedules` row this rid corresponds to). MessageParser
-    # fills this in from the parent uR record if TS itself doesn't carry it -
-    # unconfirmed against real Darwin messages yet, so treat as provisional.
+    # fills this in from the parent uR record if TS itself doesn't carry it.
     ssd: Optional[str] = Field(alias="ssd", default=None)
     late_reason: Optional[str] = Field(alias="LateReason", default=None)
     # Handling the 'Location is sometimes a list, sometimes a dict' issue
@@ -138,10 +140,6 @@ class TrainUpdate(BaseModel):
                 return [v]
             return []
         if isinstance(v, list):
-            if len(v) > 1:
-                logger.warning(
-                    f"Received multiple Locations for train {v[0].get('rid', 'unknown')}"
-                )
             return [entry for entry in v if isinstance(entry, dict) and "tpl" in entry]
         return v
 
@@ -187,20 +185,30 @@ class Watchlist:
         self,
         watched_tiplocs: Optional[set[str]] = None,
         watched_uids: Optional[set[str]] = None,
+        followed_rids: Optional[set[str]] = None,
     ):
         self.watched_tiplocs: set[str] = watched_tiplocs or set()
         self.watched_uids: set[str] = watched_uids or set()
+        # Journeys that have already matched. Most messages only mention the
+        # stops that changed, so without this a train would be recorded at
+        # the watched station and nowhere else on its route.
+        self.followed_rids: set[str] = followed_rids or set()
 
     @classmethod
     def from_db(cls, db: "Database") -> "Watchlist":
         watched_tiplocs = {row["tiploc"] for row in db.list_watchlist_stations()}
         watched_uids = {row["uid"] for row in db.list_watchlist_trains()}
-        return cls(watched_tiplocs=watched_tiplocs, watched_uids=watched_uids)
+        return cls(
+            watched_tiplocs=watched_tiplocs,
+            watched_uids=watched_uids,
+            followed_rids=db.list_recent_rids(),
+        )
 
     def refresh(self, db: "Database") -> None:
         fresh = Watchlist.from_db(db)
         self.watched_tiplocs = fresh.watched_tiplocs
         self.watched_uids = fresh.watched_uids
+        self.followed_rids = fresh.followed_rids
 
     def matches(self, kafka_msg) -> bool:
         """Lightweight check to see if this update concerns a watched train or a watched station."""
@@ -217,18 +225,25 @@ class Watchlist:
             if not isinstance(train_status, dict):
                 return False
 
+            rid = train_status.get("rid")
             if train_status.get("uid") in self.watched_uids:
+                return True
+            if rid is not None and rid in self.followed_rids:
                 return True
 
             locations = train_status.get("Location", [])
             if isinstance(locations, dict):
                 locations = [locations]
-            return any(
+            matched = any(
                 isinstance(location, dict)
                 and location.get("tpl") in self.watched_tiplocs
                 for location in locations
             )
-        except AttributeError, TypeError, ValueError, json.JSONDecodeError:
+            if matched and rid is not None:
+                self.followed_rids.add(rid)
+            return matched
+        # Parenthesised because the Airflow container imports this on 3.12
+        except (AttributeError, TypeError, ValueError):
             return False
 
 
